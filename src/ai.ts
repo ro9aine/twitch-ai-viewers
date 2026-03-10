@@ -24,7 +24,6 @@ export class AIService extends EventEmitter {
   private isCapturing: boolean = false;
   private currentProcess: FfmpegCommand | null = null;
   private tempAudioFile: string | null = null;
-  private accessToken: string | null = null;
   private _currentChannelInfo: TwitchChannelInfo | null = null;
   private messageInterval: number;
   private isProcessing: boolean = false;
@@ -33,6 +32,7 @@ export class AIService extends EventEmitter {
   private lastTranscriptionHash: string = '';
   private lastEmittedTranscription: string = '';
   private lastEmittedTime: number = 0;
+  private readonly publicClientId: string = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
 
   constructor() {
     super();
@@ -55,96 +55,77 @@ export class AIService extends EventEmitter {
     this._currentChannelInfo = info;
   }
 
-  private async generateAccessToken(): Promise<string> {
-    try {
-      logger.info('Generating new access token...');
-      const response = await axios.post('https://id.twitch.tv/oauth2/token', null, {
-        params: {
-          client_id: process.env.TWITCH_CLIENT_ID,
-          client_secret: process.env.TWITCH_CLIENT_SECRET,
-          grant_type: 'client_credentials',
-          scope: 'user:read:email channel:read:stream_key channel:manage:broadcast'
-        }
-      });
-
-      const { access_token } = response.data;
-      logger.info('New access token generated successfully');
-      return access_token;
-    } catch (error) {
-      logger.error('Error generating access token:', error);
-      throw error;
+  private normalizeChannelName(channel: string): string {
+    if (channel.startsWith('https://www.twitch.tv/')) {
+      return channel.split('/').pop()?.split('?')[0] || '';
     }
+
+    if (channel.startsWith('https://twitch.tv/')) {
+      return channel.split('/').pop()?.split('?')[0] || '';
+    }
+
+    return channel.trim();
+  }
+
+  private buildFallbackChannelInfo(channelName: string): TwitchChannelInfo {
+    return {
+      title: channelName,
+      description: '',
+      gameName: 'Unknown game',
+      viewerCount: 0,
+      isLive: true
+    };
   }
 
   private async getChannelInfo(channelName: string): Promise<TwitchChannelInfo> {
     try {
-      logger.info('Fetching channel info for:', channelName);
-
-      if (!this.accessToken) {
-        this.accessToken = await this.generateAccessToken();
-      }
-
-      // First, get the user ID from the channel name
-      const userResponse = await axios.get(`https://api.twitch.tv/helix/users?login=${channelName}`, {
+      const response = await axios.post('https://gql.twitch.tv/gql', {
+        query: `
+          query StreamMetadata($channelLogin: String!) {
+            user(login: $channelLogin) {
+              displayName
+              description
+              stream {
+                title
+                viewersCount
+                game {
+                  name
+                }
+              }
+            }
+          }
+        `,
+        variables: {
+          channelLogin: channelName
+        }
+      }, {
         headers: {
-          'Client-ID': process.env.TWITCH_CLIENT_ID,
-          'Authorization': `Bearer ${this.accessToken}`
+          'Client-ID': this.publicClientId,
+          'Content-Type': 'application/json'
         }
       });
 
-      if (userResponse.data.data.length === 0) {
+      const user = response.data?.data?.user;
+      const stream = user?.stream;
+
+      if (!user) {
         throw new Error(`Channel "${channelName}" not found`);
       }
 
-      const userId = userResponse.data.data[0].id;
-      logger.info('Found user ID:', userId);
-
-      // Now get the channel info using the user ID
-      const channelResponse = await axios.get(`https://api.twitch.tv/helix/channels?broadcaster_id=${userId}`, {
-        headers: {
-          'Client-ID': process.env.TWITCH_CLIENT_ID,
-          'Authorization': `Bearer ${this.accessToken}`
-        }
-      });
-
-      const channelData = channelResponse.data.data[0];
-
-      // Get stream info to check if live and get current game
-      const streamResponse = await axios.get(`https://api.twitch.tv/helix/streams?user_id=${userId}`, {
-        headers: {
-          'Client-ID': process.env.TWITCH_CLIENT_ID,
-          'Authorization': `Bearer ${this.accessToken}`
-        }
-      });
-
-      const streamData = streamResponse.data.data[0];
-
-      const channelInfo: TwitchChannelInfo = {
-        title: streamData?.title || channelData.title,
-        description: channelData.description,
-        gameName: streamData?.game_name || 'Not specified',
-        viewerCount: streamData?.viewer_count || 0,
-        isLive: !!streamData
-      };
-
-      logger.info('Channel info retrieved:', {
-        title: channelInfo.title,
-        game: channelInfo.gameName,
-        viewers: channelInfo.viewerCount,
-        isLive: channelInfo.isLive
-      });
-
-      return channelInfo;
-    } catch (error) {
-      logger.error('Error fetching channel info:', error);
-      if (axios.isAxiosError(error)) {
-        logger.error('API Error Details:', {
-          status: error.response?.status,
-          statusText: error.response?.statusText,
-          data: error.response?.data
-        });
+      if (!stream) {
+        throw new Error(`Channel "${channelName}" is not currently live`);
       }
-      throw error;
+
+      return {
+        title: stream.title || user.displayName || channelName,
+        description: user.description || '',
+        gameName: stream.game?.name || 'Unknown game',
+        viewerCount: stream.viewersCount || 0,
+        isLive: true
+      };
+    } catch (error) {
+      logger.warn('Falling back to generic channel info:', error);
+      return this.buildFallbackChannelInfo(channelName);
     }
   }
 
@@ -158,10 +139,7 @@ export class AIService extends EventEmitter {
     }
 
     try {
-      // Extract channel name from URL if it's a full URL
-      const channelName = channel.startsWith('https://www.twitch.tv/')
-        ? channel.split('/').pop()
-        : channel;
+      const channelName = this.normalizeChannelName(channel);
 
       if (!channelName) {
         throw new Error('Invalid channel name');
@@ -169,12 +147,8 @@ export class AIService extends EventEmitter {
 
       logger.info('Starting voice capture for channel:', channelName);
 
-      // Get channel info before starting capture
+      await this.getStreamUrl(channelName);
       this.currentChannelInfo = await this.getChannelInfo(channelName);
-
-      if (!this.currentChannelInfo.isLive) {
-        throw new Error(`Channel "${channelName}" is not currently live`);
-      }
 
       this.isCapturing = true;
       // Start the capture loop in the background
@@ -553,47 +527,12 @@ export class AIService extends EventEmitter {
 
   private async getStreamUrl(channel: string): Promise<string> {
     try {
-      // Extract channel name from URL if it's a full URL
-      const channelName = channel.startsWith('https://www.twitch.tv/')
-        ? channel.split('/').pop()
-        : channel;
+      const channelName = this.normalizeChannelName(channel);
 
       if (!channelName) {
         throw new Error('Invalid channel name');
       }
 
-      // Generate new access token if not available
-      if (!this.accessToken) {
-        this.accessToken = await this.generateAccessToken();
-      }
-
-      // First, check if the channel exists
-      const userResponse = await axios.get(`https://api.twitch.tv/helix/users?login=${channelName}`, {
-        headers: {
-          'Client-ID': process.env.TWITCH_CLIENT_ID,
-          'Authorization': `Bearer ${this.accessToken}`
-        }
-      });
-
-      if (userResponse.data.data.length === 0) {
-        throw new Error(`Channel "${channelName}" does not exist`);
-      }
-
-      const userId = userResponse.data.data[0].id;
-
-      // Then check if the stream is live and get stream info
-      const streamResponse = await axios.get(`https://api.twitch.tv/helix/streams?user_id=${userId}`, {
-        headers: {
-          'Client-ID': process.env.TWITCH_CLIENT_ID,
-          'Authorization': `Bearer ${this.accessToken}`
-        }
-      });
-
-      if (streamResponse.data.data.length === 0) {
-        throw new Error(`Channel "${channelName}" is not currently live`);
-      }
-
-      // Get the stream access token and signature using the new endpoint
       const tokenResponse = await axios.post(`https://gql.twitch.tv/gql`, {
         operationName: "PlaybackAccessToken",
         variables: {
@@ -611,8 +550,7 @@ export class AIService extends EventEmitter {
         }
       }, {
         headers: {
-          'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko',
-          'Authorization': `Bearer ${this.accessToken}`,
+          'Client-ID': this.publicClientId,
           'Content-Type': 'application/json'
         }
       });
@@ -627,16 +565,13 @@ export class AIService extends EventEmitter {
         throw new Error('Invalid token or signature received');
       }
 
-      // Get the stream URL from the stream info
-      return `https://usher.ttvnw.net/api/channel/hls/${channelName}.m3u8?client_id=kimne78kx3ncx6brgo4mv6wki5h1ko&token=${encodeURIComponent(token)}&sig=${signature}`;
+      return `https://usher.ttvnw.net/api/channel/hls/${channelName}.m3u8?client_id=${this.publicClientId}&token=${encodeURIComponent(token)}&sig=${signature}&allow_source=true&allow_audio_only=true`;
     } catch (error) {
       if (axios.isAxiosError(error)) {
-        if (error.response?.status === 401) {
-          // Try to generate a new token and retry
-          this.accessToken = await this.generateAccessToken();
-          return this.getStreamUrl(channel);
-        } else if (error.response?.status === 404) {
+        if (error.response?.status === 404) {
           logger.error('Channel not found. Please check the channel name.');
+        } else if (error.response?.status === 401 || error.response?.status === 403) {
+          logger.error('Twitch rejected the playback token request.');
         } else {
           logger.error('Error getting stream URL:', error.message);
         }

@@ -8,8 +8,6 @@ dotenv.config();
 // Validate required environment variables
 const requiredEnvVars = [
   'TWITCH_CHANNEL',
-  'TWITCH_CLIENT_ID',
-  'TWITCH_CLIENT_SECRET',
   'GROQ_API_KEY'
 ];
 
